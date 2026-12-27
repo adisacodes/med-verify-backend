@@ -1,15 +1,31 @@
 from flask import Blueprint, request, jsonify
-from app.extensions import db
+from app.extensions import db, limiter
+from app.models.drug import Drug
 from app.models.report import Report
 from app.utils.auth import admin_required
-from flask_jwt_extended import jwt_required, get_jwt_identity
+from flask_jwt_extended import jwt_required, get_jwt_identity, verify_jwt_in_request
+from flask_limiter.util import get_remote_address
 
 reports_bp = Blueprint("reports", __name__)
 
 VALID_STATUSES = ("pending", "approved", "rejected")
+MAX_PRODUCT_NAME = 255
+MAX_DESCRIPTION = 2000
+MAX_LOCATION = 255
+
+
+def user_or_ip():
+    """Rate-limit logged-in people by account, everyone else by IP address."""
+    try:
+        verify_jwt_in_request(optional=True)
+        identity = get_jwt_identity()
+    except Exception:
+        identity = None
+    return f"user:{identity}" if identity else get_remote_address()
 
 
 @reports_bp.route("", methods=["POST"])
+@limiter.limit("10 per hour;30 per day", key_func=user_or_ip)
 @jwt_required()
 def create_report():
     """
@@ -25,6 +41,9 @@ def create_report():
         required: true
         schema:
           type: object
+          required:
+            - product_name_text
+            - description
           properties:
             drug_id:
               type: integer
@@ -32,17 +51,15 @@ def create_report():
               example: 1
             product_name_text:
               type: string
-              description: Free-text product name if drug_id is unknown
+              description: Product name (max 255 characters)
               example: Panadol Extra
             description:
               type: string
+              description: What looked suspicious (max 2000 characters)
               example: Packaging looked off, blister pack seal was broken
-            photo_url:
-              type: string
-              example: https://example.com/photo.jpg
             location:
               type: string
-              description: Optional text label for the place
+              description: Optional text label for the place (max 255 characters)
               example: Nairobi CBD, River Road
             latitude:
               type: number
@@ -56,12 +73,36 @@ def create_report():
       201:
         description: Report submitted. It starts as "pending" and is not public until an admin approves it.
       400:
-        description: Invalid coordinates
+        description: Missing or invalid fields
       401:
         description: Missing or invalid JWT
+      429:
+        description: Too many reports submitted
     """
     user_id = int(get_jwt_identity())
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
+
+    product_name = str(data.get("product_name_text") or "").strip()
+    description = str(data.get("description") or "").strip()
+    location = str(data.get("location") or "").strip()
+
+    if not product_name or not description:
+        return jsonify({"error": "product_name_text and description are required"}), 400
+
+    if len(product_name) > MAX_PRODUCT_NAME:
+        return jsonify({"error": f"Product name is too long (max {MAX_PRODUCT_NAME} characters)"}), 400
+
+    if len(description) > MAX_DESCRIPTION:
+        return jsonify({"error": f"Description is too long (max {MAX_DESCRIPTION} characters)"}), 400
+
+    if len(location) > MAX_LOCATION:
+        return jsonify({"error": f"Location is too long (max {MAX_LOCATION} characters)"}), 400
+
+    drug_id = data.get("drug_id")
+    if drug_id is not None:
+        valid_id = isinstance(drug_id, int) and not isinstance(drug_id, bool)
+        if not valid_id or not db.session.get(Drug, drug_id):
+            return jsonify({"error": "drug_id does not match a known drug"}), 400
 
     latitude = data.get("latitude")
     longitude = data.get("longitude")
@@ -76,13 +117,14 @@ def create_report():
         if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
             return jsonify({"error": "latitude or longitude is out of range"}), 400
 
+    # photo_url is deliberately not accepted yet: there is no photo upload,
+    # and a free-text link would be shown publicly once a report is approved.
     report = Report(
         reporter_id=user_id,
-        drug_id=data.get("drug_id"),
-        product_name_text=data.get("product_name_text"),
-        description=data.get("description"),
-        photo_url=data.get("photo_url"),
-        location=data.get("location"),
+        drug_id=drug_id,
+        product_name_text=product_name,
+        description=description,
+        location=location,
         latitude=latitude,
         longitude=longitude,
     )
@@ -218,7 +260,7 @@ def update_report_status(report_id):
       404:
         description: Report not found
     """
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     new_status = data.get("status")
 
     if new_status not in VALID_STATUSES:

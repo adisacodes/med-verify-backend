@@ -1,6 +1,6 @@
 import re
 from flask import Blueprint, request, jsonify
-from app.extensions import db
+from app.extensions import db, limiter
 from app.models.user import User
 from flask_jwt_extended import create_access_token
 
@@ -12,6 +12,7 @@ MAX_PASSWORD_LENGTH = 128
 
 
 @auth_bp.route("/register", methods=["POST"])
+@limiter.limit("10 per hour")
 def register():
     """
     Register a new user
@@ -46,6 +47,8 @@ def register():
         description: Missing or invalid fields
       409:
         description: Email already registered
+      429:
+        description: Too many sign-ups from this address
     """
     data = request.get_json(silent=True) or {}
 
@@ -85,6 +88,7 @@ def register():
 
 
 @auth_bp.route("/login", methods=["POST"])
+@limiter.limit("10 per minute")
 def login():
     """
     Log in an existing user
@@ -112,6 +116,8 @@ def login():
         description: Login successful, returns user and access token
       401:
         description: Invalid email or password
+      429:
+        description: Too many login attempts
     """
     data = request.get_json(silent=True) or {}
     email = str(data.get("email") or "").strip().lower()
