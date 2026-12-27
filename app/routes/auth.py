@@ -1,9 +1,14 @@
+import re
 from flask import Blueprint, request, jsonify
 from app.extensions import db
 from app.models.user import User
 from flask_jwt_extended import create_access_token
 
 auth_bp = Blueprint("auth", __name__)
+
+EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+MIN_PASSWORD_LENGTH = 8
+MAX_PASSWORD_LENGTH = 128
 
 
 @auth_bp.route("/register", methods=["POST"])
@@ -32,23 +37,36 @@ def register():
               example: marian@test.com
             password:
               type: string
+              description: At least 8 characters
               example: pass1234
     responses:
       201:
         description: Account created, returns user and access token
       400:
-        description: Missing required fields
+        description: Missing or invalid fields
       409:
         description: Email already registered
     """
-    data = request.get_json()
+    data = request.get_json(silent=True) or {}
 
-    name = data.get("name")
-    email = data.get("email")
-    password = data.get("password")
+    name = str(data.get("name") or "").strip()
+    email = str(data.get("email") or "").strip().lower()
+    password = str(data.get("password") or "")
 
-    if not all([name, email, password]):
+    if not name or not email or not password:
         return jsonify({"error": "name, email, and password are required"}), 400
+
+    if len(name) > 120:
+        return jsonify({"error": "Name is too long"}), 400
+
+    if not EMAIL_PATTERN.match(email) or len(email) > 120:
+        return jsonify({"error": "Please enter a valid email address"}), 400
+
+    if len(password) < MIN_PASSWORD_LENGTH:
+        return jsonify({"error": f"Password must be at least {MIN_PASSWORD_LENGTH} characters"}), 400
+
+    if len(password) > MAX_PASSWORD_LENGTH:
+        return jsonify({"error": "Password is too long"}), 400
 
     if User.query.filter_by(email=email).first():
         return jsonify({"error": "An account with this email already exists"}), 409
@@ -95,9 +113,9 @@ def login():
       401:
         description: Invalid email or password
     """
-    data = request.get_json()
-    email = data.get("email")
-    password = data.get("password")
+    data = request.get_json(silent=True) or {}
+    email = str(data.get("email") or "").strip().lower()
+    password = str(data.get("password") or "")
 
     user = User.query.filter_by(email=email).first()
 
