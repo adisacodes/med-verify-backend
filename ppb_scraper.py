@@ -1,26 +1,45 @@
 """
 PPB Public Drug Register Scraper
 ---------------------------------
-Scrapes the Pharmacy and Poisons Board's public product register
-(products.pharmacyboardkenya.org) into a local CSV/JSON dataset for
-the counterfeit medicine verification app.
+Copies the Pharmacy and Poisons Board's public product register
+(products.pharmacyboardkenya.org) into a local CSV/JSON dataset.
 
-Confirmed via DevTools: the table uses the xCrud PHP library.
-Pagination goes through a POST to xcrud_ajax.php with an offset-based
-xcrud[start] param (0, 10, 20, ...). Each request also needs xcrud[key]
-and xcrud[instance] tokens that are embedded in the main page's HTML
-when it first loads (as hidden <input> fields), and these tokens
-appear to rotate after each AJAX call.
+How it works: the register is an xCrud table. The main page contains
+hidden key/instance tokens; each later page is a POST to xcrud_ajax.php
+with an offset (xcrud[start]), a page size (xcrud[limit]) and those
+tokens, which rotate after every response.
+
+Things learned the hard way:
+- Asking for a page past the end does not return "empty": the server
+  repeats the last page. So we stop when a page adds no new numbers.
+- The register returns different row counts for different sort orders,
+  so one view may not show every product. Take one big snapshot per sort
+  order and combine them.
+- Some registration numbers contain a hidden line break in the middle.
+  We remove all whitespace from registration numbers.
+
+Usage:
+    python ppb_scraper.py
+        default: sorted by registration date, 10 rows per request
+
+    python ppb_scraper.py --orderby product_trade_name --order asc --page-size 4000 --out big_name_asc
+        one big request in a chosen sort order, saved to big_name_asc.csv / .json
 """
+
+import argparse
+import csv
+import json
+import time
 
 import requests
 from bs4 import BeautifulSoup
-import csv
-import time
-import json
 
 BASE_URL = "https://products.pharmacyboardkenya.org/ppb_admin/pages/public_view_retention_products.php"
 PAGINATION_URL = "https://products.pharmacyboardkenya.org/ppb_admin/xcrud/xcrud_ajax.php"
+TABLE = "tbl_vw_all_items_prims_gbt"
+
+# Column names the register accepts for sorting (taken from its table headers)
+SORT_COLUMNS = ["registrationdate", "product_registration_no", "product_trade_name", "expirly"]
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -29,16 +48,14 @@ HEADERS = {
 }
 
 RESULTS_PER_PAGE = 10
-
+MAX_PAGES = 323
 REQUEST_DELAY_SECONDS = 1.5
+RETRIES = 3
+REG_NO_COLUMN = "Product Registration No"
 
 
 def extract_xcrud_tokens(html):
-    """
-    Pull the key/instance values out of a page's HTML.
-    They're hidden <input> tags with class="xcrud-data" and
-    name="key" / name="instance".
-    """
+    """Pull the key/instance values out of a page's HTML (hidden inputs)."""
     soup = BeautifulSoup(html, "html.parser")
 
     key_input = soup.find("input", {"name": "key", "class": "xcrud-data"})
@@ -60,30 +77,32 @@ def parse_table(html):
     rows = table.find_all("tr")
     records = []
 
-    # First row is the header - grab column names.
-    # Strip sort-direction arrows (the currently-sorted column gets a
-    # "↓"/"↑" prefix) so field names stay consistent across pages.
+    # Strip sort-direction arrows so field names stay the same on every page
     headers = [
         th.get_text(strip=True).lstrip("↓↑").strip()
         for th in rows[0].find_all(["th", "td"])
     ]
 
     for row in rows[1:]:
-        cells = [td.get_text(strip=True) for td in row.find_all("td")]
+        cells = [td.get_text() for td in row.find_all("td")]
         if not cells or len(cells) != len(headers):
             continue
-        record = dict(zip(headers, cells))
+
+        record = {}
+        for header, text in zip(headers, cells):
+            if header == REG_NO_COLUMN:
+                # registration numbers must not contain any whitespace at all
+                record[header] = "".join(text.split())
+            else:
+                # everything else: collapse runs of whitespace to single spaces
+                record[header] = " ".join(text.split())
         records.append(record)
 
     return records
 
 
-def fetch_page_one(session):
-    """
-    Fetch and parse the first page, and also extract the key/instance
-    tokens needed for the next request.
-    Returns (records, key, instance).
-    """
+def fetch_tokens(session):
+    """Load the main page just to get the first key/instance tokens."""
     resp = session.get(BASE_URL, headers=HEADERS, timeout=20)
     resp.raise_for_status()
 
@@ -93,92 +112,132 @@ def fetch_page_one(session):
             "Could not find key/instance in the page HTML. The site's "
             "structure may have changed - check View Page Source."
         )
+    return key, instance
 
-    return parse_table(resp.text), key, instance
 
-
-def fetch_page_n(session, start_offset, key, instance):
+def fetch_page(session, offset, key, instance, orderby, order, page_size):
     """
-    Fetch a page of results via the xCrud AJAX endpoint.
-    start_offset is 0-based: 0 = page 1, 10 = page 2, 20 = page 3, etc.
-
-    Returns (records, next_key, next_instance) - the tokens rotate
-    after each request, so we re-extract them from the response and
-    use the fresh ones for the following call.
+    Fetch one page via the AJAX endpoint.
+    Returns (records, next_key, next_instance); the tokens rotate, so the
+    next request must use the fresh ones from this response.
     """
     payload = {
         "xcrud[key]": key,
-        "xcrud[orderby]": "tbl_vw_all_items_prims_gbt.registrationdate",
-        "xcrud[order]": "desc",
-        "xcrud[start]": start_offset,
-        "xcrud[limit]": RESULTS_PER_PAGE,
+        "xcrud[orderby]": f"{TABLE}.{orderby}",
+        "xcrud[order]": order,
+        "xcrud[start]": offset,
+        "xcrud[limit]": page_size,
         "xcrud[instance]": instance,
         "xcrud[task]": "list",
         "xcrud[column]": "",
         "xcrud[phrase]": "",
     }
 
-    resp = session.post(PAGINATION_URL, headers=HEADERS, data=payload, timeout=20)
+    resp = session.post(PAGINATION_URL, headers=HEADERS, data=payload, timeout=90)
     resp.raise_for_status()
 
     records = parse_table(resp.text)
-
     new_key, new_instance = extract_xcrud_tokens(resp.text)
-    next_key = new_key or key
-    next_instance = new_instance or instance
-
-    return records, next_key, next_instance
+    return records, new_key or key, new_instance or instance
 
 
-def scrape_all(max_pages=323):
-    """Scrape all pages and return combined list of drug records."""
-    all_records = []
+def fetch_page_with_retry(session, offset, key, instance, orderby, order, page_size):
+    """Try a page a few times before giving up."""
+    for attempt in range(1, RETRIES + 1):
+        try:
+            return fetch_page(session, offset, key, instance, orderby, order, page_size)
+        except requests.RequestException as error:
+            print(f"  attempt {attempt}/{RETRIES} failed: {error}")
+            if attempt == RETRIES:
+                raise
+            time.sleep(REQUEST_DELAY_SECONDS * 2)
+
+
+def scrape_all(orderby, order, page_size=RESULTS_PER_PAGE, max_pages=MAX_PAGES):
+    """
+    Scrape page after page in the chosen sort order.
+    Every page, including the first, goes through the AJAX endpoint so all
+    pages are sorted the same way. Stops at an empty page, or at a page that
+    brings no new registration number (the server repeats the last page
+    when asked for a page past the end).
+    """
     session = requests.Session()
 
-    print("Fetching page 1 and extracting xcrud tokens...")
-    page_one_records, key, instance = fetch_page_one(session)
-    all_records.extend(page_one_records)
-    print(f"Got tokens - key: {key[:12]}..., instance: {instance[:12]}...")
+    print("Loading the register page to get tokens...")
+    key, instance = fetch_tokens(session)
 
-    for page in range(2, max_pages + 1):
-        offset = (page - 1) * RESULTS_PER_PAGE
-        print(f"Fetching page {page} (offset {offset})...")
+    all_records = []
+    seen = set()
+    for page in range(1, max_pages + 1):
+        offset = (page - 1) * page_size
+        print(f"Fetching page {page} (offset {offset}, up to {page_size} rows)...")
         try:
-            records, key, instance = fetch_page_n(session, offset, key, instance)
-            if not records:
-                print(f"No records on page {page} (offset {offset}) - stopping. "
-                      f"If this is well before page {max_pages}, something else "
-                      f"is likely wrong (not just end-of-data).")
-                break
-            all_records.extend(records)
-        except requests.RequestException as e:
-            print(f"Error on page {page}: {e}")
+            records, key, instance = fetch_page_with_retry(
+                session, offset, key, instance, orderby, order, page_size
+            )
+        except requests.RequestException:
+            print(f"Giving up at page {page}. Saving what was collected so far.")
             break
 
+        if not records:
+            print(f"No records on page {page} - stopping.")
+            break
+
+        numbers = {r.get(REG_NO_COLUMN, "") for r in records}
+        if numbers <= seen:
+            print(f"Page {page} only repeats rows already collected - stopping.")
+            break
+
+        all_records.extend(records)
+        seen.update(numbers)
         time.sleep(REQUEST_DELAY_SECONDS)
 
     return all_records
 
 
-def save_to_csv(records, filename="ppb_drug_register.csv"):
+def summarize(records):
+    """Print how many rows and how many distinct registration numbers we got."""
+    numbers = [r.get(REG_NO_COLUMN, "") for r in records]
+    unique = {n for n in numbers if n}
+    print()
+    print(f"Rows scraped: {len(records)}")
+    print(f"Unique registration numbers: {len(unique)}")
+    print(f"Repeated rows: {len(records) - len(unique)}")
+
+
+def save_to_csv(records, filename):
     if not records:
         print("No records to save.")
         return
-    keys = records[0].keys()
     with open(filename, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=keys)
+        writer = csv.DictWriter(f, fieldnames=list(records[0].keys()))
         writer.writeheader()
         writer.writerows(records)
     print(f"Saved {len(records)} records to {filename}")
 
 
-def save_to_json(records, filename="ppb_drug_register.json"):
+def save_to_json(records, filename):
     with open(filename, "w", encoding="utf-8") as f:
         json.dump(records, f, indent=2, ensure_ascii=False)
     print(f"Saved {len(records)} records to {filename}")
 
 
+def main():
+    parser = argparse.ArgumentParser(description="Scrape the PPB public drug register.")
+    parser.add_argument("--orderby", choices=SORT_COLUMNS, default="registrationdate")
+    parser.add_argument("--order", choices=["asc", "desc"], default="desc")
+    parser.add_argument("--page-size", type=int, default=RESULTS_PER_PAGE,
+                        help="rows per request (the register accepts large values)")
+    parser.add_argument("--out", default="ppb_drug_register",
+                        help="output file name without extension")
+    parser.add_argument("--max-pages", type=int, default=MAX_PAGES)
+    args = parser.parse_args()
+
+    records = scrape_all(args.orderby, args.order, args.page_size, args.max_pages)
+    summarize(records)
+    save_to_csv(records, f"{args.out}.csv")
+    save_to_json(records, f"{args.out}.json")
+
+
 if __name__ == "__main__":
-    data = scrape_all()
-    save_to_csv(data)
-    save_to_json(data)
+    main()

@@ -6,3 +6,5 @@ instance/
 migrations/
 *.db
 .DS_Store
+big_*
+ppb_by_regno.*
