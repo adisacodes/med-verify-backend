@@ -13,6 +13,8 @@ class Drug(db.Model):
     country_of_origin = db.Column(db.String(100))
     manufacturer = db.Column(db.String(255))
     registration_expiry = db.Column(db.String(50))  # kept as string - PPB dates come in inconsistent formats
+    # Month (YYYY-MM) of the newest copy of the PPB register this product appeared in
+    last_seen = db.Column(db.String(7), index=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
     def to_dict(self):
@@ -25,4 +27,5 @@ class Drug(db.Model):
             "country_of_origin": self.country_of_origin,
             "manufacturer": self.manufacturer,
             "registration_expiry": self.registration_expiry,
+            "last_seen": self.last_seen,
         }
